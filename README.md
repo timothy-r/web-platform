@@ -21,7 +21,7 @@ Open [BioSim4 Live](http://127.0.0.1:8080/). The first run compiles the simulato
 sibling checkout. It runs with the settings in `../biosim4/examples/live-viewer.ini`.
 
 BioSim publishes JPEGs under `.runtime/biosim/frames`. Nginx mounts that directory read-only
-and serves the latest image at `/frames/latest.jpg`. Compose also keeps the simulator build
+and serves `/frames/status.json`, the versioned JPEG it names, and `/frames/latest.jpg`. Compose also keeps the simulator build
 and logs under `.runtime/biosim`.
 
 To stop the simulation and keep its final frame available, run `docker compose stop biosim`.
