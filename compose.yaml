@@ -17,6 +17,7 @@ services:
       BIOSIM4_LIVE_FRAME_DIR: /run/biosim/frames
     volumes:
       - ../biosim4:/source:ro
+      - ./biosim/control.py:/opt/biosim/control.py:ro
       - ./.runtime/biosim:/run/biosim
     command:
       - bash
@@ -25,4 +26,4 @@ services:
         mkdir -p frames logs images
         cmake -S /source -B build
         cmake --build build --target biosim4 --parallel 4
-        exec build/src/biosim4 /source/examples/live-viewer.ini
+        exec python3 /opt/biosim/control.py build/src/biosim4 /source/examples/live-viewer.ini
