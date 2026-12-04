@@ -1,0 +1,28 @@
+name: web-platform
+
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./nginx/biosim-viewer.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../biosim-viewer/public:/usr/share/nginx/html:ro
+      - ./.runtime/biosim/frames:/frames:ro
+
+  biosim:
+    image: biosim4:latest
+    working_dir: /run/biosim
+    environment:
+      BIOSIM4_LIVE_FRAME_DIR: /run/biosim/frames
+    volumes:
+      - ../biosim4:/source:ro
+      - ./.runtime/biosim:/run/biosim
+    command:
+      - bash
+      - -ec
+      - |
+        mkdir -p frames logs images
+        cmake -S /source -B build
+        cmake --build build --target biosim4 --parallel 4
+        exec build/src/biosim4 /source/examples/live-viewer.ini
