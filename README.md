@@ -31,11 +31,17 @@ BioSim publishes JPEGs under `.runtime/biosim/frames`. Nginx mounts that directo
 and serves `/frames/status.json`, the versioned JPEG it names, and `/frames/latest.jpg`.
 Compose also keeps the simulator build and logs under `.runtime/biosim`.
 
-Nginx proxies `GET /api/simulation` and `POST /api/simulation/{start,pause,resume,step,stop,restart}` to the
+Nginx proxies `GET /api/simulation` and `POST /api/simulation/{start,pause,resume,step,stop,restart,settings}` to the
 control process inside the BioSim container. POST requests require `X-BioSim-Control: 1`.
 The control process runs a single simulator child and its port stays inside the Compose network.
 It sends Pause and Resume to BioSim over a private Unix socket inherited at launch.
 The existing Start action also resumes a paused run.
+
+Send a settings patch with the current `runId` from `/frames/status.json` and the Altruism values to change.
+For example, the JSON body `{"runId":"<current run ID>","altruism":{"similarityThreshold":0.65}}` changes one field.
+The other supported fields are `firstKinGeneration` and `passesPerSacrifice`. The control response reports
+the scheduled revision and effective step in `settingsChange`. The frame status reports that revision
+after the step completes. Edits apply to the current run.
 
 To stop the simulation and keep its final frame available, run `docker compose stop biosim`.
 To stop the local platform, run `docker compose down`.
