@@ -28,10 +28,16 @@ class SimulationProcess:
 
     def status(self, action=None):
         with self.lock:
-            self._check_exit()
             step_already_queued = action == "step" and self.command_pending == b"S"
             self._read_command_result(0)
+            self._check_exit()
             if action == "start":
+                if self.process is not None and self.state in ("stopped", "finished"):
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired as error:
+                        raise TimeoutError("BioSim is still shutting down") from error
+                    self._check_exit()
                 if self.process is None:
                     self._start()
                 elif self.state == "paused" or self.command_pending:
@@ -44,21 +50,32 @@ class SimulationProcess:
                 if self.state != "paused" or self.process is None:
                     raise CommandConflict("Pause the simulation before stepping")
                 self._request(b"S")
+            elif action == "stop" and self.process is not None and self.command_pending != b"T":
+                if self.state in ("running", "paused"):
+                    self._request(b"T", "stopped")
             elif action == "restart":
                 self._stop()
                 self._start()
 
             self._check_exit()
             status = {"state": self.state}
-            if self.command_pending == b"S":
-                status["pendingCommand"] = "step"
+            pending = {b"S": "step", b"T": "stop"}.get(self.command_pending)
+            if pending:
+                status["pendingCommand"] = pending
             return status
 
     def _check_exit(self):
         if self.process is not None and (exit_code := self.process.poll()) is not None:
-            self.state = "finished" if exit_code == 0 else "failed"
             self.process = None
-            self._close_control()
+            try:
+                if exit_code == 0:
+                    self._read_command_result(0)
+                    if self.state != "stopped":
+                        self.state = "finished"
+                else:
+                    self.state = "failed"
+            finally:
+                self._close_control()
 
     def _close_control(self):
         if self.control is not None:
@@ -80,6 +97,8 @@ class SimulationProcess:
             self.state = "running"
         elif reply == b"F":
             self.state = "finished"
+        elif reply == b"T":
+            self.state = "stopped"
         elif reply == b"I":
             raise CommandConflict("Pause the simulation before stepping")
         elif reply in (b"", b"C"):
@@ -94,13 +113,13 @@ class SimulationProcess:
         if not self._read_command_result(3):
             raise TimeoutError("BioSim has not processed the previous command")
         self._check_exit()
-        if self.process is None or self.state == target_state:
+        if self.process is None or self.state == target_state or self.state in ("stopped", "finished"):
             return
         if self.control is None:
             raise OSError("BioSim's control socket is unavailable")
         self.control.sendall(command)
         self.command_pending = command
-        if not self._read_command_result(3) and command != b"S":
+        if not self._read_command_result(3) and command not in (b"S", b"T"):
             raise TimeoutError("BioSim has not reached a step boundary")
 
     def _start(self):
@@ -158,7 +177,7 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = self.path.removeprefix("/api/simulation/")
-        if action == self.path or action not in ("start", "pause", "resume", "step", "restart"):
+        if action == self.path or action not in ("start", "pause", "resume", "step", "stop", "restart"):
             self.send_error(404)
             return
         if self.headers.get("X-BioSim-Control") != "1":
@@ -182,9 +201,9 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
 
         body = json.dumps(status).encode("utf-8")
-        step_pending = action == "step" and status.get("pendingCommand") == "step"
-        self.send_response(202 if step_pending else 200)
-        if step_pending:
+        action_pending = action is not None and status.get("pendingCommand") == action
+        self.send_response(202 if action_pending else 200)
+        if action_pending:
             self.send_header("Location", "/api/simulation")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
