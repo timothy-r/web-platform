@@ -2,7 +2,9 @@
 
 import json
 import os
+import select
 import signal
+import socket
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,26 +17,24 @@ class SimulationProcess:
         self.command = command
         self.frame_status = Path(os.environ["BIOSIM4_LIVE_FRAME_DIR"]) / "status.json"
         self.process = None
+        self.control = None
+        self.command_pending = False
         self.state = "idle"
         self.lock = Lock()
 
     def status(self, action=None):
         with self.lock:
             self._check_exit()
+            self._read_command_result(0)
             if action == "start":
-                if self.state == "paused":
-                    if self._signal(signal.SIGCONT):
-                        self.state = "running"
-                elif self.process is None:
+                if self.process is None:
                     self._start()
-            elif action == "pause" and self.state == "running":
-                if self._signal(signal.SIGSTOP):
-                    # Wait for the stop to take effect before acknowledging Pause.
-                    _, status = os.waitpid(self.process.pid, os.WUNTRACED)
-                    if os.WIFSTOPPED(status):
-                        self.state = "paused"
-                    else:
-                        self.process.returncode = os.waitstatus_to_exitcode(status)
+                elif self.state == "paused" or self.command_pending:
+                    self._request(b"R", "running")
+            elif action == "pause" and self.process is not None:
+                self._request(b"P", "paused")
+            elif action == "resume" and self.process is not None:
+                self._request(b"R", "running")
             elif action == "restart":
                 self._stop()
                 self._start()
@@ -46,11 +46,63 @@ class SimulationProcess:
         if self.process is not None and (exit_code := self.process.poll()) is not None:
             self.state = "finished" if exit_code == 0 else "failed"
             self.process = None
+            self._close_control()
+
+    def _close_control(self):
+        if self.control is not None:
+            self.control.close()
+            self.control = None
+        self.command_pending = False
+
+    def _read_command_result(self, timeout):
+        if not self.command_pending:
+            return True
+        readable, _, _ = select.select([self.control], [], [], timeout)
+        if not readable:
+            return False
+        reply = self.control.recv(1)
+        self.command_pending = False
+        if reply == b"P":
+            self.state = "paused"
+        elif reply == b"R":
+            self.state = "running"
+        elif reply in (b"", b"C"):
+            self._close_control()
+            self._check_exit()
+        else:
+            raise OSError("BioSim rejected the simulation command")
+        return True
+
+    def _request(self, command, target_state):
+        # A timed-out HTTP request can still have a command awaiting a step boundary.
+        if not self._read_command_result(3):
+            raise TimeoutError("BioSim has not processed the previous command")
+        self._check_exit()
+        if self.process is None or self.state == target_state:
+            return
+        if self.control is None:
+            raise OSError("BioSim's control socket is unavailable")
+        self.control.sendall(command)
+        self.command_pending = True
+        if not self._read_command_result(3):
+            raise TimeoutError("BioSim has not reached a step boundary")
 
     def _start(self):
         try:
             self.frame_status.unlink(missing_ok=True)
-            self.process = subprocess.Popen(self.command, start_new_session=True)
+            parent, child = socket.socketpair()
+            try:
+                with child:
+                    self.process = subprocess.Popen(
+                        self.command,
+                        env={**os.environ, "BIOSIM4_CONTROL_FD": str(child.fileno())},
+                        pass_fds=(child.fileno(),),
+                        start_new_session=True,
+                    )
+            except BaseException:
+                parent.close()
+                raise
+            self.control = parent
         except OSError:
             self.state = "failed"
             raise
@@ -67,14 +119,13 @@ class SimulationProcess:
         if self.process is None:
             return
         self._signal(signal.SIGTERM)
-        if self.state == "paused":
-            self._signal(signal.SIGCONT)
         try:
             self.process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             self._signal(signal.SIGKILL)
             self.process.wait()
         self.process = None
+        self._close_control()
         self.state = "idle"
 
     def close(self):
@@ -91,7 +142,7 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = self.path.removeprefix("/api/simulation/")
-        if action == self.path or action not in ("start", "pause", "restart"):
+        if action == self.path or action not in ("start", "pause", "resume", "restart"):
             self.send_error(404)
             return
         if self.headers.get("X-BioSim-Control") != "1":
@@ -102,6 +153,10 @@ class ControlHandler(BaseHTTPRequestHandler):
     def _status(self, action=None):
         try:
             status = self.server.simulation.status(action)
+        except TimeoutError as error:
+            self.log_error("Simulation control timed out: %s", error)
+            self.send_error(503, "Simulation command is awaiting a step boundary")
+            return
         except OSError as error:
             self.log_error("Simulation control failed: %s", error)
             self.send_error(500, "Simulation control failed")

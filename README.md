@@ -20,16 +20,19 @@ docker compose up
 Open [BioSim4 Live](http://127.0.0.1:8080/). The BioSim service compiles the simulator using the
 sibling checkout, then waits for **Start**. Each run uses `../biosim4/examples/live-viewer.ini`.
 
-**Pause** holds the simulation and its current frame. **Resume** continues the same run.
+**Pause** waits for BioSim to finish the current step, then holds the simulation and its latest published frame.
+**Resume** continues the same run.
 **Restart** starts a new run at generation zero, including from a paused run.
 
 BioSim publishes JPEGs under `.runtime/biosim/frames`. Nginx mounts that directory read-only
 and serves `/frames/status.json`, the versioned JPEG it names, and `/frames/latest.jpg`.
 Compose also keeps the simulator build and logs under `.runtime/biosim`.
 
-Nginx proxies `GET /api/simulation` and `POST /api/simulation/{start,pause,restart}` to the
+Nginx proxies `GET /api/simulation` and `POST /api/simulation/{start,pause,resume,restart}` to the
 control process inside the BioSim container. POST requests require `X-BioSim-Control: 1`.
 The control process runs a single simulator child and its port stays inside the Compose network.
+It sends Pause and Resume to BioSim over a private Unix socket inherited at launch.
+The existing Start action also resumes a paused run.
 
 To stop the simulation and keep its final frame available, run `docker compose stop biosim`.
 To stop the local platform, run `docker compose down`.
