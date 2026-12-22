@@ -22,13 +22,15 @@ sibling checkout, then waits for **Start**. Each run uses `../biosim4/examples/l
 
 **Pause** waits for BioSim to finish the current step, then holds the simulation and its latest published frame.
 **Resume** continues the same run.
+**Step once** advances a paused run by one step and shows the resulting frame. It then pauses again,
+or reports completion if that was the final step of the run.
 **Restart** starts a new run at generation zero, including from a paused run.
 
 BioSim publishes JPEGs under `.runtime/biosim/frames`. Nginx mounts that directory read-only
 and serves `/frames/status.json`, the versioned JPEG it names, and `/frames/latest.jpg`.
 Compose also keeps the simulator build and logs under `.runtime/biosim`.
 
-Nginx proxies `GET /api/simulation` and `POST /api/simulation/{start,pause,resume,restart}` to the
+Nginx proxies `GET /api/simulation` and `POST /api/simulation/{start,pause,resume,step,restart}` to the
 control process inside the BioSim container. POST requests require `X-BioSim-Control: 1`.
 The control process runs a single simulator child and its port stays inside the Compose network.
 It sends Pause and Resume to BioSim over a private Unix socket inherited at launch.

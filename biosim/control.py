@@ -12,19 +12,24 @@ from pathlib import Path
 from threading import Event, Lock
 
 
+class CommandConflict(Exception):
+    pass
+
+
 class SimulationProcess:
     def __init__(self, command):
         self.command = command
         self.frame_status = Path(os.environ["BIOSIM4_LIVE_FRAME_DIR"]) / "status.json"
         self.process = None
         self.control = None
-        self.command_pending = False
+        self.command_pending = None
         self.state = "idle"
         self.lock = Lock()
 
     def status(self, action=None):
         with self.lock:
             self._check_exit()
+            step_already_queued = action == "step" and self.command_pending == b"S"
             self._read_command_result(0)
             if action == "start":
                 if self.process is None:
@@ -35,12 +40,19 @@ class SimulationProcess:
                 self._request(b"P", "paused")
             elif action == "resume" and self.process is not None:
                 self._request(b"R", "running")
+            elif action == "step" and not step_already_queued:
+                if self.state != "paused" or self.process is None:
+                    raise CommandConflict("Pause the simulation before stepping")
+                self._request(b"S")
             elif action == "restart":
                 self._stop()
                 self._start()
 
             self._check_exit()
-            return {"state": self.state}
+            status = {"state": self.state}
+            if self.command_pending == b"S":
+                status["pendingCommand"] = "step"
+            return status
 
     def _check_exit(self):
         if self.process is not None and (exit_code := self.process.poll()) is not None:
@@ -52,7 +64,7 @@ class SimulationProcess:
         if self.control is not None:
             self.control.close()
             self.control = None
-        self.command_pending = False
+        self.command_pending = None
 
     def _read_command_result(self, timeout):
         if not self.command_pending:
@@ -61,11 +73,15 @@ class SimulationProcess:
         if not readable:
             return False
         reply = self.control.recv(1)
-        self.command_pending = False
+        self.command_pending = None
         if reply == b"P":
             self.state = "paused"
         elif reply == b"R":
             self.state = "running"
+        elif reply == b"F":
+            self.state = "finished"
+        elif reply == b"I":
+            raise CommandConflict("Pause the simulation before stepping")
         elif reply in (b"", b"C"):
             self._close_control()
             self._check_exit()
@@ -73,7 +89,7 @@ class SimulationProcess:
             raise OSError("BioSim rejected the simulation command")
         return True
 
-    def _request(self, command, target_state):
+    def _request(self, command, target_state=None):
         # A timed-out HTTP request can still have a command awaiting a step boundary.
         if not self._read_command_result(3):
             raise TimeoutError("BioSim has not processed the previous command")
@@ -83,8 +99,8 @@ class SimulationProcess:
         if self.control is None:
             raise OSError("BioSim's control socket is unavailable")
         self.control.sendall(command)
-        self.command_pending = True
-        if not self._read_command_result(3):
+        self.command_pending = command
+        if not self._read_command_result(3) and command != b"S":
             raise TimeoutError("BioSim has not reached a step boundary")
 
     def _start(self):
@@ -142,7 +158,7 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = self.path.removeprefix("/api/simulation/")
-        if action == self.path or action not in ("start", "pause", "resume", "restart"):
+        if action == self.path or action not in ("start", "pause", "resume", "step", "restart"):
             self.send_error(404)
             return
         if self.headers.get("X-BioSim-Control") != "1":
@@ -153,6 +169,9 @@ class ControlHandler(BaseHTTPRequestHandler):
     def _status(self, action=None):
         try:
             status = self.server.simulation.status(action)
+        except CommandConflict as error:
+            self.send_error(409, str(error))
+            return
         except TimeoutError as error:
             self.log_error("Simulation control timed out: %s", error)
             self.send_error(503, "Simulation command is awaiting a step boundary")
@@ -163,7 +182,10 @@ class ControlHandler(BaseHTTPRequestHandler):
             return
 
         body = json.dumps(status).encode("utf-8")
-        self.send_response(200)
+        step_pending = action == "step" and status.get("pendingCommand") == "step"
+        self.send_response(202 if step_pending else 200)
+        if step_pending:
+            self.send_header("Location", "/api/simulation")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
