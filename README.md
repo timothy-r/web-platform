@@ -25,7 +25,8 @@ sibling checkout, then waits for **Start**. Each run uses `../biosim4/examples/l
 **Step once** advances a paused run by one step and shows the resulting frame. It then pauses again,
 or reports completion if that was the final step of the run.
 **Stop** ends a running or paused run at a completed step and leaves that frame visible.
-**Restart** starts a new run at generation zero, including from a paused run.
+**Restart** asks BioSim to stop at a completed step and waits for it to exit before
+starting a new run at generation zero. A paused run can stop at its current step.
 
 BioSim publishes JPEGs under `.runtime/biosim/frames`. Nginx mounts that directory read-only
 and serves `/frames/status.json`, the versioned JPEG it names, and `/frames/latest.jpg`.

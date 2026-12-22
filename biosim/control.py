@@ -52,11 +52,20 @@ class SimulationProcess:
         self.settings_request = None
         self.settings_change = None
         self.settings_error = None
+        self.restart_pending = False
+        self.restart_stop_sent = False
+        self.restart_error = None
         self.state = "idle"
         self.lock = Lock()
 
     def status(self, action=None, settings=None):
         with self.lock:
+            if self.restart_pending:
+                if action not in (None, "restart"):
+                    raise CommandConflict("Wait for the restart to finish")
+                self._advance_restart()
+                return self._status_response()
+
             step_already_queued = action == "step" and self.command_pending == b"S"
             self._read_command_result(0)
             self._check_exit()
@@ -85,19 +94,57 @@ class SimulationProcess:
             elif action == "settings":
                 self._change_settings(*settings)
             elif action == "restart":
-                self._stop()
-                self._start()
+                self.restart_error = None
+                if self.process is None:
+                    self._start()
+                else:
+                    self.restart_pending = True
+                    self.restart_stop_sent = self.command_pending == b"T"
+                    self._advance_restart()
 
             self._check_exit()
-            status = {"state": self.state}
-            pending = {b"S": "step", b"T": "stop", b"A": "settings"}.get(self.command_pending)
-            if pending:
-                status["pendingCommand"] = pending
-            if self.settings_change:
-                status["settingsChange"] = self.settings_change
-            if self.settings_error:
-                status["settingsError"] = self.settings_error
-            return status
+            return self._status_response()
+
+    def _status_response(self):
+        status = {"state": self.state}
+        pending = {b"S": "step", b"T": "stop", b"A": "settings"}.get(self.command_pending)
+        if self.restart_pending:
+            pending = "restart"
+        if pending:
+            status["pendingCommand"] = pending
+        if self.settings_change:
+            status["settingsChange"] = self.settings_change
+        if self.settings_error:
+            status["settingsError"] = self.settings_error
+        if self.restart_error:
+            status["restartError"] = self.restart_error
+        return status
+
+    def poll_restart(self):
+        # Progress a queued restart even if the client disconnects after receiving its acknowledgement.
+        if self.lock.acquire(blocking=False):
+            try:
+                if self.restart_pending:
+                    self._advance_restart()
+            finally:
+                self.lock.release()
+
+    def _advance_restart(self):
+        try:
+            self._read_command_result(0)
+            self._check_exit()
+            if self.process is None:
+                self.restart_pending = False
+                if self.state == "failed":
+                    self.restart_error = "BioSim exited before it could stop cooperatively."
+                else:
+                    self._start()
+            elif not self.restart_stop_sent and self.command_pending is None and self.state in ("running", "paused"):
+                self._send_command(b"T")
+                self.restart_stop_sent = True
+        except (CommandConflict, OSError) as error:
+            self.restart_pending = False
+            self.restart_error = str(error)
 
     def _change_settings(self, run_id, changes):
         if self.process is None or self.state not in ("running", "paused"):
@@ -190,14 +237,18 @@ class SimulationProcess:
             return
         if self.state == target_state:
             return
+        self._send_command(command)
+        if not self._read_command_result(3) and self.command_pending not in (b"S", b"T", b"A"):
+            raise TimeoutError("BioSim has not reached a step boundary")
+
+    def _send_command(self, command):
         if self.control is None:
             raise OSError("BioSim's control socket is unavailable")
         self.control.sendall(command)
         self.command_pending = command[:1]
-        if not self._read_command_result(3) and self.command_pending not in (b"S", b"T", b"A"):
-            raise TimeoutError("BioSim has not reached a step boundary")
 
     def _start(self):
+        self.restart_error = None
         self.settings_request = None
         self.settings_change = None
         self.settings_error = None
@@ -243,6 +294,7 @@ class SimulationProcess:
 
     def close(self):
         with self.lock:
+            self.restart_pending = False
             self._stop()
 
 
@@ -317,6 +369,8 @@ def main():
         try:
             while not shutdown.is_set():
                 server.handle_request()
+                if not shutdown.is_set():
+                    server.simulation.poll_restart()
         finally:
             server.simulation.close()
 
